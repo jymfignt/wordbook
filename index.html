@@ -2,8 +2,9 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#0b0e17">
+<meta name="robots" content="noindex,nofollow">
 <title>趣味背单词</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -173,14 +174,14 @@ button{font-family:inherit}
 
     <button id="gistToggle" class="gist-toggle" type="button">☁️ 云端同步（可选）</button>
     <div id="gistPanel" class="gist-panel" hidden>
-      <input id="gistId" type="text" placeholder="Gist ID（公开 Gist 的 URL 末段）" autocomplete="off">
+      <input id="gistId" type="text" placeholder="Gist ID（网址末段）" autocomplete="off">
       <input id="gistToken" type="password" placeholder="GitHub Token（仅 gist 权限）" autocomplete="off">
       <div class="gist-tip">Token 只保存在本机浏览器；数据加密后再上传，Gist 内容为密文。多设备请使用同一个密码。</div>
     </div>
 
     <button id="gateBtn" style="margin-top:10px">进入</button>
     <div id="gateMsg" class="msg"></div>
-    <div class="tiny">所有数据使用 AES-GCM 加密。密码不会被存储，忘记无法找回。</div>
+    <div class="tiny">词库和学习记录使用 AES-GCM 加密。密码不会被存储，忘记无法找回。</div>
   </div>
 </div>
 
@@ -268,7 +269,7 @@ button{font-family:inherit}
           <button id="btnGistRefresh">从云端刷新</button>
           <button id="btnGistClear" class="danger">断开同步</button>
         </div>
-        <div class="tiny">使用公开 Gist 存放加密数据，Token 只存本机。多设备填同一个 Gist ID 和各自生成的 Token 即可同步，但必须使用同一个密码。加载时会自动选用本地/云端较新的版本。</div>
+        <div class="tiny">建议使用专用的非公开 Gist。Token 以明文存于本机浏览器，请勿在公用设备配置。多设备填同一个 Gist ID 和各自生成的 Token 即可同步，但必须使用同一个密码。加载时会自动选用本地/云端较新的版本。</div>
       </div>
 
       <h3>背景图</h3>
@@ -318,7 +319,6 @@ button{font-family:inherit}
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
 <script>
 /* =========================================================
    工具函数
@@ -366,10 +366,20 @@ function getGistConfig(){
     return (c && c.id && c.token) ? c : null;
   } catch { return null; }
 }
-function saveGistConfig(id, token){
-  localStorage.setItem(GIST_CONFIG_KEY, JSON.stringify({ id: id.trim(), token: token.trim() }));
+let syncRevision = 0, cloudPaused = false;
+function cancelPendingSync(){
+  syncRevision++;
+  clearTimeout(gistPushTimer);
+  pendingPush = null;
+}
+function saveGistConfig(id, token, lastCloudIv = null){
+  cancelPendingSync();
+  cloudPaused = false;
+  localStorage.setItem(GIST_CONFIG_KEY, JSON.stringify({ id: id.trim(), token: token.trim(), lastCloudIv }));
 }
 function clearGistConfig(){
+  cancelPendingSync();
+  cloudPaused = false;
   localStorage.removeItem(GIST_CONFIG_KEY);
 }
 
@@ -380,24 +390,26 @@ async function fetchGistVault(cfg){
       'Authorization': 'Bearer ' + cfg.token,
       'Accept': 'application/vnd.github+json'
     },
+    signal: AbortSignal.timeout(15000),
     cache: 'no-store'
   });
   if (res.status === 404) throw new Error('Gist 不存在或 Token 无权限');
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const gist = await res.json();
   const file = gist.files && gist.files['vw_data.json'];
-  if (!file || !file.content) return null;
+  if (!file) return null;
+  if (file.truncated) throw new Error('云端文件过大，已暂停同步');
   try {
     const p = JSON.parse(file.content);
-    if (!p || !p.salt || !p.iv || !p.ct) return null;
+    if (!p?.salt || !p.iv || !p.ct) throw new Error();
     return p;
-  } catch { return null; }
+  } catch { throw new Error('云端文件格式错误，已暂停同步'); }
 }
 
 async function pushGistVault(cfg, payload){
   if (!cfg) return;
   const res = await fetch(GIST_API + cfg.id, {
-    method: 'PATCH',
+    method: 'PATCH', signal: AbortSignal.timeout(15000),
     headers: {
       'Authorization': 'Bearer ' + cfg.token,
       'Accept': 'application/vnd.github+json',
@@ -413,29 +425,44 @@ async function pushGistVault(cfg, payload){
   }
 }
 
-/* Gist 推送防抖（缩短到 1.5 秒） */
-let gistPushTimer = null, pendingPush = null;
-function scheduleGistPush(cfg, payload){
-  pendingPush = { cfg, payload };
+// Serialize writes so an older request cannot finish after a newer one.
+let gistPushTimer = null, pendingPush = null, activePush = Promise.resolve();
+function scheduleGistPush(cfg, payload, flush){
+  pendingPush = { cfg, payload, revision: syncRevision };
   clearTimeout(gistPushTimer);
-  gistPushTimer = setTimeout(() => {
-    if (!pendingPush) return;
-    const { cfg: c, payload: p } = pendingPush;
-    pendingPush = null;
-    pushGistVault(c, p).catch(e => {
-      console.warn('Gist 推送失败', e);
-      toast('云端同步失败：' + e.message);
-    });
-  }, 1500);
+  if (flush) return flushPendingPush();
+  gistPushTimer = setTimeout(flushPendingPush, 1500);
+  return 'queued';
 }
 
 async function flushPendingPush(){
-  if (!pendingPush) return;
-  const { cfg, payload } = pendingPush;
+  if (!pendingPush) return activePush;
+  const { cfg, payload, revision } = pendingPush;
   pendingPush = null;
   clearTimeout(gistPushTimer);
-  try { await pushGistVault(cfg, payload); }
-  catch (e) { console.warn('flush 推送失败', e); }
+  activePush = activePush.then(async () => {
+    if (revision !== syncRevision || cloudPaused) return 'local';
+    try {
+      const remote = await fetchGistVault(cfg);
+      const current = getGistConfig();
+      if (revision !== syncRevision || current?.id !== cfg.id) return 'local';
+      if ((remote?.iv ?? null) !== current.lastCloudIv) {
+        cloudPaused = 'conflict';
+        renderGistStatus();
+        toast('同步冲突：已保留本机和云端数据，请先备份');
+        return 'paused';
+      }
+      await pushGistVault(cfg, payload);
+      if (revision === syncRevision && getGistConfig()?.id === cfg.id) {
+        localStorage.setItem(GIST_CONFIG_KEY, JSON.stringify({...current, lastCloudIv: payload.iv}));
+      }
+      return 'synced';
+    } catch (e) {
+      toast('已保存到本机，云端同步失败：' + e.message);
+      return 'failed';
+    }
+  });
+  return activePush;
 }
 
 /* =========================================================
@@ -463,50 +490,53 @@ function getLocalPayload(){
 
 async function tryDecryptPayload(payload, pw){
   if (!payload) return 'bad';
-  saltB64 = payload.salt;
   let key;
   try { key = await deriveKey(pw, b64ToBuf(payload.salt)); }
   catch { return 'bad'; }
   try {
     const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(payload.iv) }, key, b64ToBuf(payload.ct));
     state = normalize(JSON.parse(dec.decode(pt)));
+    saltB64 = payload.salt;
     cryptoKey = key;
     return 'ok';
   } catch { return 'bad'; }
+}
+
+async function encryptSnapshot(snapshot, key, salt){
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(snapshot));
+  return { v: 1, salt, iv: bufToB64(iv), ct: bufToB64(ct), ts: Date.now() };
 }
 
 /**
  * 保存数据。
  * @param {boolean} flush  true 时跳过防抖，立即推送 Gist（用于导入、页面隐藏等关键时机）
  */
-async function saveNow(flush = false){
-  if (!cryptoKey || !state) return;
-  try {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cryptoKey, enc.encode(JSON.stringify(state)));
-    const payload = { v: 1, salt: saltB64, iv: bufToB64(iv), ct: bufToB64(ct), ts: Date.now() };
-
-    // 本地立即写，保证离线不丢
+let saveTimer = null, localWrites = Promise.resolve();
+function saveNow(flush = false, localOnly = false){
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (!cryptoKey || !state) return Promise.resolve('skipped');
+  const snapshot = JSON.stringify(state), key = cryptoKey, salt = saltB64;
+  const revision = syncRevision;
+  // Order local writes independently of network latency.
+  const write = localWrites.then(async () => {
+    const payload = await encryptSnapshot(snapshot, key, salt);
     localStorage.setItem(STORE_KEY, JSON.stringify(payload));
-
+    return payload;
+  });
+  localWrites = write.catch(() => {});
+  return write.then(payload => {
     const cfg = getGistConfig();
-    if (!cfg) return;
-
-    if (flush){
-      // 立即推送，跳过防抖
-      pendingPush = null;
-      clearTimeout(gistPushTimer);
-      try { await pushGistVault(cfg, payload); }
-      catch (e) { console.warn('立即推送失败', e); toast('云端同步失败：' + e.message); }
-    } else {
-      scheduleGistPush(cfg, payload);
-    }
-  } catch (e) {
-    console.warn(e);
-    toast('保存失败：浏览器存储空间可能已满');
-  }
+    if (localOnly) return 'local';
+    if (cloudPaused) return 'paused';
+    if (!cfg || revision !== syncRevision) return 'local';
+    return scheduleGistPush(cfg, payload, flush);
+  }, () => {
+    toast('保存失败，请检查浏览器存储空间，暂勿关闭页面');
+    return 'unsaved';
+  });
 }
-let saveTimer = null;
 function scheduleSave(){
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => saveNow(false), 700);
@@ -516,7 +546,7 @@ async function createVault(pw){
   saltB64 = bufToB64(crypto.getRandomValues(new Uint8Array(16)));
   cryptoKey = await deriveKey(pw, b64ToBuf(saltB64));
   state = defaultState();
-  await saveNow(false);
+  if (await saveNow(false) === 'unsaved') throw new Error('无法保存到本机');
 }
 
 /* =========================================================
@@ -527,9 +557,9 @@ function defaultState(){
     v: 1,
     createdAt: Date.now(),
     words: [],
-    prog: {},
+    prog: Object.create(null),
     daily: {},
-    wrong: {},
+    wrong: Object.create(null),
     settings: {
       playlists: [{ name: '我的收藏夹', url: '', bvid: '' }],
       bg: '',
@@ -545,9 +575,9 @@ function normalize(raw){
     v: 1,
     createdAt: s.createdAt || Date.now(),
     words: Array.isArray(s.words) ? s.words : [],
-    prog: (s.prog && typeof s.prog === 'object') ? s.prog : {},
+    prog: Object.assign(Object.create(null), s.prog),
     daily: (s.daily && typeof s.daily === 'object') ? s.daily : {},
-    wrong: (s.wrong && typeof s.wrong === 'object') ? s.wrong : {},
+    wrong: Object.assign(Object.create(null), s.wrong),
     settings: Object.assign({}, d.settings, s.settings || {})
   };
   if (!Array.isArray(out.settings.playlists) || !out.settings.playlists.length){
@@ -598,14 +628,18 @@ function gateMsg(t){
 }
 
 async function handleEnter(){
+  if ($('#gateBtn').disabled) return;
   const msg = $('#gateMsg');
   msg.textContent = '';
   const pw = $('#pw1').value;
 
   const gi = $('#gistId').value.trim();
   const gt = $('#gistToken').value.trim();
-  if (gi && gt) saveGistConfig(gi, gt);
-  const cfg = getGistConfig();
+  if (!!gi !== !!gt) return gateMsg('请同时填写 Gist ID 和 Token');
+  const cfg = gi ? {id: gi, token: gt} : null;
+  if (localStorage.getItem(STORE_KEY) !== null && !getLocalPayload()) {
+    return gateMsg('本地数据格式错误，已停止以避免覆盖，请先保留原数据');
+  }
 
   const hasLocal = !!getLocalPayload();
   const isNew = !hasLocal;
@@ -619,8 +653,8 @@ async function handleEnter(){
 
   $('#gateBtn').disabled = true;
 
-  // 并行拉取 Gist 和本地
-  let gistPayload = null, gistError = null;
+  // 先核对云端，再选择本地或云端记录。
+  let gistPayload = null, gistError = null, conflict = false;
   if (cfg){
     try { gistPayload = await fetchGistVault(cfg); }
     catch (e) { gistError = e.message; }
@@ -631,7 +665,25 @@ async function handleEnter(){
   let payload = null;
   let source = 'none';
   if (gistPayload && localPayload){
-    if ((gistPayload.ts || 0) >= (localPayload.ts || 0)){
+    const previous = getGistConfig();
+    const base = previous?.id === cfg.id ? previous.lastCloudIv : undefined;
+    // Legacy configurations lack a baseline. Keep their timestamp fallback.
+    if (base !== undefined && localPayload.iv !== base && gistPayload.iv !== base &&
+        localPayload.iv !== gistPayload.iv) {
+      conflict = true;
+      gistError = '同步冲突，请先备份';
+      gistPayload = null;
+      payload = localPayload; source = 'local';
+    } else if (gistPayload.salt !== localPayload.salt) {
+      if (!confirm('本机和云端使用不同的词库或密码。确认后将验证并用云端词库替换本机。取消则仅打开本机，暂停上传。')) {
+        gistError = '未选择云端词库';
+        gistPayload = null;
+        payload = localPayload; source = 'local';
+      } else {
+        payload = gistPayload; source = 'gist';
+      }
+    } else if (base !== undefined ? localPayload.iv === base || localPayload.iv === gistPayload.iv
+                                  : (gistPayload.ts || 0) >= (localPayload.ts || 0)){
       payload = gistPayload; source = 'gist';
     } else {
       payload = localPayload; source = 'local';
@@ -655,9 +707,12 @@ async function handleEnter(){
       return;
     }
     try {
+      if (cfg) saveGistConfig(gi, gt);
+      else clearGistConfig();
       await createVault(pw);
       enterApp('new');
     } catch (e){
+      state = null; cryptoKey = null;
       gateMsg('初始化失败：' + e.message);
       $('#gateBtn').disabled = false;
     }
@@ -672,13 +727,20 @@ async function handleEnter(){
     return;
   }
 
-  // 如果本地较新，立即推送覆盖 Gist，让其他设备能拿到
-  if (source === 'local' && gistPayload && cfg){
-    try { await pushGistVault(cfg, payload); }
-    catch (e) { console.warn('推送本地较新数据到云端失败', e); }
+  try {
+    // Keep a verified cloud copy locally for the next offline unlock.
+    if (source === 'gist') localStorage.setItem(STORE_KEY, JSON.stringify(payload));
+    if (!cfg) clearGistConfig();
+    else if (!gistError) saveGistConfig(gi, gt, gistPayload?.iv);
+    cloudPaused = conflict ? 'conflict' : !!gistError;
+  } catch {
+    state = null; cryptoKey = null;
+    $('#gateBtn').disabled = false;
+    return gateMsg('无法保存到浏览器，请检查本地存储空间');
   }
-
+  if (source === 'local' && gistPayload && cfg) scheduleGistPush(cfg, payload, false);
   enterApp(source);
+  if (gistError) toast('已使用本地进度并暂停上传：' + gistError);
 }
 
 function enterApp(source){
@@ -748,7 +810,7 @@ function renderTimer(){
    学习逻辑
 ========================================================= */
 const INTERVALS = [20, 300, 1800, 7200, 86400, 3*86400, 7*86400, 21*86400];
-let cur = null, revealed = false, combo = 0;
+let cur = null, revealed = false, grading = false, combo = 0;
 
 function pickWord(){
   const words = state.words;
@@ -803,7 +865,8 @@ function renderStudy(){
 }
 
 function grade(g){
-  if (!cur) return;
+  if (!cur || !revealed || grading) return;
+  grading = true;
   markStudyActive();
 
   const now = Date.now(), id = cur.id, d = todayKey();
@@ -832,6 +895,7 @@ function grade(g){
   el.classList.add(g === 2 ? 'flash-ok' : g === 0 ? 'flash-bad' : 'flash-mid');
   setTimeout(() => {
     el.classList.remove('flash-ok', 'flash-bad', 'flash-mid');
+    grading = false;
     cur = null; revealed = false;
     renderStudy();
   }, 170);
@@ -937,7 +1001,11 @@ function renderGistStatus(){
   const cfg = getGistConfig();
   const el = $('#gistStatus');
   if (!el) return;
-  if (cfg){
+  if (cloudPaused === 'conflict') {
+    el.textContent = '同步冲突，上传已暂停。先导出本机备份，再按需从云端刷新。';
+  } else if (cloudPaused) {
+    el.textContent = '云端读取失败，自动上传已暂停。请检查连接后重新解锁。';
+  } else if (cfg){
     el.innerHTML = `✅ 已配置：Gist ID <code>${esc(cfg.id.slice(0,8))}…</code>`;
     $('#setGistId').value = cfg.id;
     $('#setGistToken').value = cfg.token;
@@ -990,11 +1058,19 @@ function itemsToText(items){
 }
 
 async function pdfToText(file){
-  if (!window.pdfjsLib) throw new Error('PDF 解析库未加载，请检查网络');
+  if (!window.pdfjsLib) {
+    await new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js';
+      script.onload = resolve;
+      script.onerror = () => reject(new Error('PDF 解析库未加载，请检查网络'));
+      document.head.appendChild(script);
+    });
+  }
   pdfjsLib.GlobalWorkerOptions.workerSrc =
     'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
   const data = await file.arrayBuffer();
-  const pdf = await pdfjsLib.getDocument({ data }).promise;
+  const pdf = await pdfjsLib.getDocument({ data, isEvalSupported: false }).promise;
   const out = [];
   for (let i = 1; i <= pdf.numPages; i++){
     const page = await pdf.getPage(i);
@@ -1007,7 +1083,7 @@ async function pdfToText(file){
 /* ---------- 文本 → 词条 ---------- */
 function parseWordLines(text){
   const out = [], seen = new Set();
-  const POS = /^((?:n|v|vt|vi|adj|adv|prep|conj|pron|num|art|int|aux|abbr|phr)\s*\.?\s*)+/i;
+  const POS = /^(?:(?:vt|vi|n|v|adj|adv|prep|conj|pron|num|art|int|aux|abbr|phr)(?:\.\s*|\s+))+/i;
 
   for (let raw of String(text).split(/\r?\n/)){
     let line = raw.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
@@ -1015,7 +1091,7 @@ function parseWordLines(text){
     if (/^\d{1,4}$/.test(line)) continue;
     if (!/^[A-Za-z]/.test(line)) continue;
 
-    const m = line.match(/^([A-Za-z][A-Za-z'’\-]*(?: [A-Za-z][A-Za-z'’\-]*){0,2}) (.+)$/);
+    const m = line.match(/^([A-Za-z][A-Za-z'’\-]*(?: (?![A-Za-z]+\.)(?:[A-Za-z][A-Za-z'’\-]*)){0,2}) (.+)$/);
     if (!m) continue;
 
     let w = m[1].trim();
@@ -1063,7 +1139,8 @@ function playPlaylist(i){
       frame.src = `//player.bilibili.com/player.html?bvid=${encodeURIComponent(p.bvid)}&page=1&autoplay=1&danmaku=0&high_quality=1`;
     }, 60);
   } else if (p.url){
-    window.open(p.url, '_blank', 'noopener');
+    if (!/^https?:\/\//i.test(p.url)) return toast('请使用 http 或 https 歌单链接');
+    window.open(p.url, '_blank', 'noopener,noreferrer');
   } else {
     toast('这个歌单还没设置链接，去「设置」里填一下');
   }
@@ -1116,7 +1193,7 @@ function bindEvents(){
   $$('#gradeRow button').forEach(b => b.onclick = () => grade(+b.dataset.g));
 
   document.addEventListener('keydown', e => {
-    if (!cryptoKey || $('#tab-study').hidden) return;
+    if (e.repeat || !cryptoKey || $('#tab-study').hidden || !$('#musicModal').hidden) return;
     const tag = document.activeElement && document.activeElement.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
     if (e.code === 'Space'){
@@ -1143,7 +1220,7 @@ function bindEvents(){
 
   // 锁定
   $('#btnLock').onclick = async () => {
-    await saveNow(true);
+    if (await saveNow(true) === 'unsaved') return;
     cryptoKey = null; state = null;
     location.reload();
   };
@@ -1208,24 +1285,33 @@ function bindEvents(){
     }
     cur = null; revealed = false;
     studyActive = false;
-    // 关键：导入后立即推送，不等防抖
-    await saveNow(true);
+    // 导入后立即保存并区分本地、远端结果。
+    const result = await saveNow(true);
     renderAll();
-    const cfg = getGistConfig();
-    toast(`导入完成：新增 ${added} 个，共 ${state.words.length} 个单词${cfg ? '，已同步云端' : ''}`);
+    if (result === 'unsaved') return;
+    const sync = {synced: '，已同步云端', failed: '，云端同步失败', paused: '，云端同步已暂停'};
+    toast(`导入完成：新增 ${added} 个，共 ${state.words.length} 个单词${sync[result] || ''}`);
   };
 
   // Gist 同步：保存并测试
   $('#btnGistSave').onclick = async () => {
+    if (cloudPaused === 'conflict') return toast('请先备份，再从云端刷新或断开同步');
     const id = $('#setGistId').value.trim();
     const token = $('#setGistToken').value.trim();
     if (!id || !token) return toast('请填写 Gist ID 和 Token');
-    saveGistConfig(id, token);
-    const cfg = getGistConfig();
+    const revision = syncRevision;
     try {
-      const payload = await fetchGistVault(cfg);
-      if (payload) toast('连接成功，云端已有数据。如需载入请点「从云端刷新」');
-      else toast('连接成功，云端暂无数据。之后的修改会自动上传');
+      const payload = await fetchGistVault({ id, token });
+      if (revision !== syncRevision) return;
+      if (payload && payload.salt !== saltB64) {
+        return toast('此 Gist 属于另一份词库，请先备份，再从解锁页载入');
+      }
+      if (payload && payload.ts > (getLocalPayload()?.ts || 0)) {
+        return toast('云端有更新，请在解锁页载入，暂未更改配置');
+      }
+      saveGistConfig(id, token, payload?.iv);
+      const result = await saveNow(true);
+      if (result === 'synced') toast('连接成功，当前词库已同步');
     } catch (e){
       toast('连接失败：' + e.message);
     }
@@ -1237,16 +1323,31 @@ function bindEvents(){
     if (!confirm('从云端刷新会覆盖当前本地进度，确定吗？')) return;
     const cfg = getGistConfig();
     if (!cfg) return toast('未配置云端同步');
+    cancelPendingSync();
+    // Keep unsaved edits locally if the remote request fails.
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      if (await saveNow(false, true) === 'unsaved') return;
+    }
+    const revision = syncRevision;
+    const before = JSON.stringify(state);
     try {
+      await activePush;
+      await localWrites;
       const payload = await fetchGistVault(cfg);
+      if (revision !== syncRevision) return;
       if (!payload) return toast('云端暂无数据');
       const pt = await crypto.subtle.decrypt(
         { name: 'AES-GCM', iv: b64ToBuf(payload.iv) },
         cryptoKey, b64ToBuf(payload.ct)
       );
-      saltB64 = payload.salt;
-      state = normalize(JSON.parse(dec.decode(pt)));
-      await saveNow(false);
+      if (revision !== syncRevision || payload.salt !== saltB64) return toast('同步配置已更改，请重新解锁');
+      if (JSON.stringify(state) !== before) return toast('刷新期间本地有变动，请重新确认');
+      const next = normalize(JSON.parse(dec.decode(pt)));
+      localStorage.setItem(STORE_KEY, JSON.stringify(payload));
+      state = next;
+      cur = null; revealed = false; combo = 0; studyActive = false;
+      saveGistConfig(cfg.id, cfg.token, payload.iv);
       applyBg();
       renderAll();
       toast('已从云端刷新');
@@ -1270,16 +1371,26 @@ function bindEvents(){
     if (np.length < 4) return toast('密码至少 4 位');
     const np2 = prompt('再输入一次新密码：');
     if (np !== np2) return toast('两次输入不一致');
-    saltB64 = bufToB64(crypto.getRandomValues(new Uint8Array(16)));
-    cryptoKey = await deriveKey(np, b64ToBuf(saltB64));
-    await saveNow(true);
-    toast('密码已修改，其他设备需使用新密码同步');
+    const oldSalt = saltB64, oldKey = cryptoKey;
+    const nextSalt = bufToB64(crypto.getRandomValues(new Uint8Array(16)));
+    cryptoKey = await deriveKey(np, b64ToBuf(nextSalt));
+    saltB64 = nextSalt;
+    const result = await saveNow(true);
+    if (result === 'unsaved') { cryptoKey = oldKey; saltB64 = oldSalt; return; }
+    if (result === 'synced') toast('密码已修改，其他设备需使用新密码同步');
+    else if (result !== 'unsaved') toast('已修改本机密码，云端未更新');
   };
 
   // 导出备份
-  $('#btnExport').onclick = () => {
-    const raw = localStorage.getItem(STORE_KEY);
-    if (!raw) return toast('暂无数据');
+  $('#btnExport').onclick = async () => {
+    // Export the current edits without resetting the save timer or sync timestamp.
+    if (!state || !cryptoKey) return toast('暂无数据');
+    let raw;
+    try {
+      raw = JSON.stringify(await encryptSnapshot(JSON.stringify(state), cryptoKey, saltB64));
+    } catch {
+      return toast('备份生成失败，请重试');
+    }
     const blob = new Blob([raw], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -1295,15 +1406,24 @@ function bindEvents(){
     const f = e.target.files[0];
     if (!f) return;
     const r = new FileReader();
-    r.onload = () => {
+    r.onload = async () => {
       try {
         const p = JSON.parse(r.result);
         if (!p.salt || !p.iv || !p.ct) throw new Error('格式不对');
-        if (!confirm('导入将覆盖当前本地数据，确定吗？')) return;
+        const password = prompt('请输入备份密码验证文件，验证通过后才能覆盖本地数据');
+        if (password === null) return;
+        const key = await deriveKey(password, b64ToBuf(p.salt));
+        const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(p.iv) }, key, b64ToBuf(p.ct));
+        if (!Array.isArray(JSON.parse(dec.decode(pt)).words)) throw new Error();
+        if (!confirm('恢复将覆盖当前本地数据并断开 Gist 同步，确定吗？')) return;
+        await localWrites;
         localStorage.setItem(STORE_KEY, r.result);
+        clearGistConfig();
+        state = null; cryptoKey = null;
+        clearTimeout(saveTimer);
         location.reload();
       } catch {
-        toast('这不是有效的备份文件');
+        toast('备份密码错误、文件损坏或浏览器存储空间不足');
       }
     };
     r.readAsText(f);
@@ -1311,9 +1431,13 @@ function bindEvents(){
   };
 
   // 清空
-  $('#btnReset').onclick = () => {
+  $('#btnReset').onclick = async () => {
     if (!confirm('确定清空本地全部数据？此操作不可恢复！')) return;
     if (!confirm('再确认一次：真的要删除所有单词和记录吗？（云端不会自动删除）')) return;
+    clearTimeout(saveTimer);
+    cancelPendingSync();
+    state = null; cryptoKey = null;
+    await localWrites;
     localStorage.removeItem(STORE_KEY);
     location.reload();
   };
@@ -1321,24 +1445,14 @@ function bindEvents(){
   // 页面切后台/关闭前：强制 flush 一次，避免防抖没完成就丢数据
   document.addEventListener('visibilitychange', () => {
     if (document.hidden){
-      flushPendingPush();
-      if (state && cryptoKey) saveNow(false);
+      if (state && cryptoKey) saveNow(true);
     } else if (state){
       renderTimer();
       updateStudyDot();
       if (!$('#tab-stats').hidden) renderStats();
     }
   });
-  window.addEventListener('beforeunload', () => {
-    if (state && cryptoKey){
-      // 同步写本地（fetch 在 beforeunload 里可能被中断，但 localStorage 同步可行）
-      try {
-        const iv = crypto.getRandomValues(new Uint8Array(12));
-        // 注意：加密是异步的，beforeunload 里无法 await。这里只做 localStorage 兜底，
-        // 真正的云端推送靠 visibilitychange 触发。
-      } catch {}
-    }
-  });
+
 }
 
 /* =========================================================
