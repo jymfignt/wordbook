@@ -82,6 +82,13 @@ def run(browser):
         page.click("#btnGistSave")
         expect(page.locator("#toast")).to_contain_text("已同步")
         assert len(uploads) == 1
+        # Exporting during the debounce window must leave the pending sync intact.
+        with page.expect_download():
+            page.fill(".pl-name", "Updated playlist")
+            page.click("#btnExport")
+        page.wait_for_timeout(2600)
+        assert len(uploads) == 2, "backup cancelled the pending Gist sync"
+        assert cloud["file"] == page.evaluate("localStorage.getItem('vw_vault_v1')")
         cloud["fail_write"] = True
         page.fill("#importText", "again 再次")
         page.click("#btnImportText")

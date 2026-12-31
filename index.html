@@ -490,6 +490,12 @@ async function tryDecryptPayload(payload, pw){
   } catch { return 'bad'; }
 }
 
+async function encryptSnapshot(snapshot, key, salt){
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(snapshot));
+  return { v: 1, salt, iv: bufToB64(iv), ct: bufToB64(ct), ts: Date.now() };
+}
+
 /**
  * 保存数据。
  * @param {boolean} flush  true 时跳过防抖，立即推送 Gist（用于导入、页面隐藏等关键时机）
@@ -503,9 +509,7 @@ function saveNow(flush = false, localOnly = false){
   const revision = syncRevision;
   // Order local writes independently of network latency.
   const write = localWrites.then(async () => {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(snapshot));
-    const payload = { v: 1, salt, iv: bufToB64(iv), ct: bufToB64(ct), ts: Date.now() };
+    const payload = await encryptSnapshot(snapshot, key, salt);
     localStorage.setItem(STORE_KEY, JSON.stringify(payload));
     return payload;
   });
@@ -1354,9 +1358,14 @@ function bindEvents(){
 
   // 导出备份
   $('#btnExport').onclick = async () => {
-    if (await saveNow(false, true) === 'unsaved') return;
-    const raw = localStorage.getItem(STORE_KEY);
-    if (!raw) return toast('暂无数据');
+    // Export the current edits without resetting the save timer or sync timestamp.
+    if (!state || !cryptoKey) return toast('暂无数据');
+    let raw;
+    try {
+      raw = JSON.stringify(await encryptSnapshot(JSON.stringify(state), cryptoKey, saltB64));
+    } catch {
+      return toast('备份生成失败，请重试');
+    }
     const blob = new Blob([raw], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
