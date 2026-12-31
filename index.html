@@ -372,10 +372,10 @@ function cancelPendingSync(){
   clearTimeout(gistPushTimer);
   pendingPush = null;
 }
-function saveGistConfig(id, token){
+function saveGistConfig(id, token, lastCloudIv = null){
   cancelPendingSync();
   cloudPaused = false;
-  localStorage.setItem(GIST_CONFIG_KEY, JSON.stringify({ id: id.trim(), token: token.trim() }));
+  localStorage.setItem(GIST_CONFIG_KEY, JSON.stringify({ id: id.trim(), token: token.trim(), lastCloudIv }));
 }
 function clearGistConfig(){
   cancelPendingSync();
@@ -443,7 +443,19 @@ async function flushPendingPush(){
   activePush = activePush.then(async () => {
     if (revision !== syncRevision || cloudPaused) return 'local';
     try {
+      const remote = await fetchGistVault(cfg);
+      const current = getGistConfig();
+      if (revision !== syncRevision || current?.id !== cfg.id) return 'local';
+      if ((remote?.iv ?? null) !== current.lastCloudIv) {
+        cloudPaused = 'conflict';
+        renderGistStatus();
+        toast('同步冲突：已保留本机和云端数据，请先备份');
+        return 'paused';
+      }
       await pushGistVault(cfg, payload);
+      if (revision === syncRevision && getGistConfig()?.id === cfg.id) {
+        localStorage.setItem(GIST_CONFIG_KEY, JSON.stringify({...current, lastCloudIv: payload.iv}));
+      }
       return 'synced';
     } catch (e) {
       toast('已保存到本机，云端同步失败：' + e.message);
@@ -642,7 +654,7 @@ async function handleEnter(){
   $('#gateBtn').disabled = true;
 
   // 先核对云端，再选择本地或云端记录。
-  let gistPayload = null, gistError = null;
+  let gistPayload = null, gistError = null, conflict = false;
   if (cfg){
     try { gistPayload = await fetchGistVault(cfg); }
     catch (e) { gistError = e.message; }
@@ -653,7 +665,16 @@ async function handleEnter(){
   let payload = null;
   let source = 'none';
   if (gistPayload && localPayload){
-    if (gistPayload.salt !== localPayload.salt) {
+    const previous = getGistConfig();
+    const base = previous?.id === cfg.id ? previous.lastCloudIv : undefined;
+    // Legacy configurations lack a baseline. Keep their timestamp fallback.
+    if (base !== undefined && localPayload.iv !== base && gistPayload.iv !== base &&
+        localPayload.iv !== gistPayload.iv) {
+      conflict = true;
+      gistError = '同步冲突，请先备份';
+      gistPayload = null;
+      payload = localPayload; source = 'local';
+    } else if (gistPayload.salt !== localPayload.salt) {
       if (!confirm('本机和云端使用不同的词库或密码。确认后将验证并用云端词库替换本机。取消则仅打开本机，暂停上传。')) {
         gistError = '未选择云端词库';
         gistPayload = null;
@@ -661,7 +682,8 @@ async function handleEnter(){
       } else {
         payload = gistPayload; source = 'gist';
       }
-    } else if ((gistPayload.ts || 0) >= (localPayload.ts || 0)){
+    } else if (base !== undefined ? localPayload.iv === base || localPayload.iv === gistPayload.iv
+                                  : (gistPayload.ts || 0) >= (localPayload.ts || 0)){
       payload = gistPayload; source = 'gist';
     } else {
       payload = localPayload; source = 'local';
@@ -709,8 +731,8 @@ async function handleEnter(){
     // Keep a verified cloud copy locally for the next offline unlock.
     if (source === 'gist') localStorage.setItem(STORE_KEY, JSON.stringify(payload));
     if (!cfg) clearGistConfig();
-    else if (!gistError) saveGistConfig(gi, gt);
-    cloudPaused = !!gistError;
+    else if (!gistError) saveGistConfig(gi, gt, gistPayload?.iv);
+    cloudPaused = conflict ? 'conflict' : !!gistError;
   } catch {
     state = null; cryptoKey = null;
     $('#gateBtn').disabled = false;
@@ -979,7 +1001,9 @@ function renderGistStatus(){
   const cfg = getGistConfig();
   const el = $('#gistStatus');
   if (!el) return;
-  if (cloudPaused) {
+  if (cloudPaused === 'conflict') {
+    el.textContent = '同步冲突，上传已暂停。先导出本机备份，再按需从云端刷新。';
+  } else if (cloudPaused) {
     el.textContent = '云端读取失败，自动上传已暂停。请检查连接后重新解锁。';
   } else if (cfg){
     el.innerHTML = `✅ 已配置：Gist ID <code>${esc(cfg.id.slice(0,8))}…</code>`;
@@ -1271,6 +1295,7 @@ function bindEvents(){
 
   // Gist 同步：保存并测试
   $('#btnGistSave').onclick = async () => {
+    if (cloudPaused === 'conflict') return toast('请先备份，再从云端刷新或断开同步');
     const id = $('#setGistId').value.trim();
     const token = $('#setGistToken').value.trim();
     if (!id || !token) return toast('请填写 Gist ID 和 Token');
@@ -1284,7 +1309,7 @@ function bindEvents(){
       if (payload && payload.ts > (getLocalPayload()?.ts || 0)) {
         return toast('云端有更新，请在解锁页载入，暂未更改配置');
       }
-      saveGistConfig(id, token);
+      saveGistConfig(id, token, payload?.iv);
       const result = await saveNow(true);
       if (result === 'synced') toast('连接成功，当前词库已同步');
     } catch (e){
@@ -1322,7 +1347,7 @@ function bindEvents(){
       localStorage.setItem(STORE_KEY, JSON.stringify(payload));
       state = next;
       cur = null; revealed = false; combo = 0; studyActive = false;
-      cloudPaused = false;
+      saveGistConfig(cfg.id, cfg.token, payload.iv);
       applyBg();
       renderAll();
       toast('已从云端刷新');

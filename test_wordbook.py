@@ -138,6 +138,26 @@ def run(browser):
     second.click("#btnImportText")
     expect(second.locator("#toast")).to_contain_text("已暂停")
     assert len(uploads) == count
+    # Another browser has edited the remote vault since this device went offline.
+    cloud["fail_read"] = cloud["fail_write"] = False
+    third = new_device()
+    unlock(third, gist=True)
+    third.click('[data-tab="settings"]')
+    third.fill("#importText", "remote 远程\nextra 额外")
+    third.click("#btnImportText")
+    expect(third.locator("#toast")).to_contain_text("已同步")
+    remote_copy = cloud["file"]
+    second.reload()
+    unlock(second)
+    second.click('[data-tab="settings"]')
+    expect(second.locator("#wordCount b")).to_have_text("3", timeout=1000)
+    expect(second.locator("#gistStatus")).to_contain_text("冲突")
+    second.wait_for_timeout(1700)
+    assert cloud["file"] == remote_copy
+    second.once("dialog", lambda d: d.accept())
+    second.click("#btnGistRefresh")
+    expect(second.locator("#wordCount b")).to_have_text("4")
+    third.close()
     second.close()
     assert not errors, errors
     print("PASS: import, grading, backup, restore, Gist write failure, disconnect, offline unlock")
